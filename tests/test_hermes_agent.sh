@@ -374,7 +374,7 @@ HERMES_SERVICE_TEXT="$(cat "$REPO_ROOT/lib/hermes-service.nix")"
 HERMES_WRAPPER_TEXT="$(cat "$REPO_ROOT/scripts/hermes-wrapper.nix")"
 HERMES_TEMPLATE_TEXT="$(cat "$REPO_ROOT/templates/hermes-agent.nix")"
 HERMES_NIX_CONFIG_TEMPLATE_TEXT="$(cat "$REPO_ROOT/templates/hermes-agent-nix-config.nix")"
-assert_contains "source: hermes input points at Hermes Agent v0.21.0 tag" "$FLAKE_TEXT" 'github:NousResearch/hermes-agent/v2026.8.31'
+assert_contains "source: hermes input points at Hermes Agent v0.22.5 tag" "$FLAKE_TEXT" 'github:NousResearch/hermes-agent/v0.22.5'
 assert_contains "source: flake imports extracted service helper" "$FLAKE_TEXT" 'import ./lib/hermes-service.nix'
 assert_contains "source: helper package defines service binary" "$HERMES_SERVICE_TEXT" 'writeShellScriptBin "service"'
 assert_contains "source: service command documents gateway actions" "$HERMES_SERVICE_TEXT" 'service gateway start|stop|restart|status'
@@ -1714,6 +1714,19 @@ GENERATED_SECRET_A="openrouter-secret-$$"
 GENERATED_SECRET_B="openai-secret-$$"
 GENERATED_NON_SECRET="forward-me-$$"
 GENERATED_UNRELATED_TOKEN="unrelated-token-$$"
+GENERATED_PROVIDER_ENVS=(
+  ALIBABA_CODING_PLAN_CN_API_KEY="$GENERATED_SECRET_B"
+  ALIBABA_TOKEN_PLAN_CN_API_KEY="$GENERATED_SECRET_B"
+  ALIBABA_TOKEN_PLAN_API_KEY="$GENERATED_SECRET_B"
+  COMMANDCODE_API_KEY="$GENERATED_SECRET_B"
+  MODEL_API_KEY="$GENERATED_SECRET_B"
+  META_API_KEY="$GENERATED_SECRET_B"
+  META_MODEL_API_KEY="$GENERATED_SECRET_B"
+  NEBIUS_API_KEY="$GENERATED_SECRET_B"
+  NEBIUS_TOKEN_FACTORY_API_KEY="$GENERATED_SECRET_B"
+  RAMP_ROUTER_API_KEY="$GENERATED_SECRET_B"
+  ROUTER_API_KEY="$GENERATED_SECRET_B"
+)
 
 GENERATED_OUTPUT="$({
   OPENROUTER_API_KEY="$GENERATED_SECRET_A" \
@@ -1721,9 +1734,12 @@ GENERATED_OUTPUT="$({
   UNRELATED_TOKEN="$GENERATED_UNRELATED_TOKEN" \
   HERMES_NON_SECRET="$GENERATED_NON_SECRET" \
   OCSB_EXEC_OVERRIDE=1 \
-  "$WRAPPER" --strategy direct --overwrite --persist-dir "$PERSIST_MAIN" \
+  env "${GENERATED_PROVIDER_ENVS[@]}" "$WRAPPER" --strategy direct --overwrite --persist-dir "$PERSIST_MAIN" \
     --env OPENROUTER_API_KEY --env OPENAI_API_KEY --env HERMES_NON_SECRET -- \
-    bash -lc 'printf "%s\n%s\n%s\n" "${OPENROUTER_API_KEY:-}" "${OPENAI_API_KEY:-}" "${HERMES_NON_SECRET:-}"'
+    bash -lc 'printf "%s\n%s\n%s\n" "${OPENROUTER_API_KEY:-}" "${OPENAI_API_KEY:-}" "${HERMES_NON_SECRET:-}"
+      for name in "$@"; do
+        printf "%s=%s\n" "$name" "${!name:-}"
+      done' _ "${GENERATED_PROVIDER_ENVS[@]%%=*}"
 })"
 
 GEN_SECRET_A_LINE="$(printf '%s\n' "$GENERATED_OUTPUT" | sed -n '1p')"
@@ -1741,6 +1757,11 @@ assert "generated env file excludes unrelated host token" bash -lc '! grep -Fq -
 assert "generated env file sourced OPENROUTER_API_KEY" test "$GEN_SECRET_A_LINE" = "$GENERATED_SECRET_A"
 assert "generated env file sourced OPENAI_API_KEY" test "$GEN_SECRET_B_LINE" = "$GENERATED_SECRET_B"
 assert "non-secret --env still forwards" test "$GEN_NON_SECRET_LINE" = "$GENERATED_NON_SECRET"
+for _provider_env in "${GENERATED_PROVIDER_ENVS[@]}"; do
+  _env_name="${_provider_env%%=*}"
+  assert "generated env file auto-captures $_env_name" grep -Fq -- "export $_env_name=" "$GENERATED_FILE"
+  assert "generated env file sourced $_env_name" grep -Fxq -- "$_provider_env" <<< "$GENERATED_OUTPUT"
+done
 
 echo "--- OCSB_FORWARD_ENV sanitization regression ---"
 SANITIZE_PERSIST="$TMPDIR/persist-sanitize"
