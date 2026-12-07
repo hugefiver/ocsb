@@ -42,7 +42,7 @@ if [[ "$BUILD_LIGHTWEIGHT_WRAPPER" -eq 1 || "$BUILD_SERVICE_FIXTURE" -eq 1 ]]; t
     echo "fixture builders cannot be combined with test arguments" >&2
     exit 2
   }
-elif [[ "$SOURCE_ONLY" != "1" && -z "$WRAPPER" ]]; then
+elif [[ "$SOURCE_ONLY" != "1" && "$TEST_CASE" != "gateway-graceful-stop" && -z "$WRAPPER" ]]; then
   echo "Usage: $0 [--source-only] [--case NAME] <path-to-ocsb-hermes-binary>" >&2
   exit 2
 fi
@@ -399,6 +399,10 @@ for _env_name in AI_GATEWAY_API_KEY ALIBABA_CODING_PLAN_API_KEY GH_TOKEN GITHUB_
 done
 assert_contains "source: caller file plus explicit secret env is rejected" "$HERMES_WRAPPER_TEXT" 'secret names cannot be combined with --api-keys-env-file'
 assert_contains "source: caller file refusal tells users to merge secret names" "$HERMES_WRAPPER_TEXT" 'merge $_API_KEYS_ENV_NAMES_LIST into --api-keys-env-file'
+assert_contains "source: wrapper resolves sandbox payload pid for graceful stop" "$HERMES_WRAPPER_TEXT" 'resolve_sandbox_payload_pid'
+assert_contains "source: wrapper forwards SIGTERM in gateway mode" "$HERMES_WRAPPER_TEXT" 'forward_gateway_term'
+assert_contains "source: wrapper skips background daemons when NO_GATEWAY=1" "$HERMES_WRAPPER_TEXT" 'export OCSB_SKIP_DAEMONS=1'
+assert_contains "source: service helper waits 30s before SIGKILL escalation" "$HERMES_SERVICE_TEXT" 'for ((i = 0; i < 300; i++)); do'
 
 if [[ "$SOURCE_ONLY" == "1" ]]; then
   echo ""
@@ -1583,6 +1587,163 @@ caller_file_secret_case() {
   echo "CLEANUP PASS: hermes caller-file secret fixtures"
 }
 
+gateway_graceful_stop_case() {
+  local case_dir="$TMPDIR/gateway-graceful-stop"
+  local nix_file="$case_dir/fixture.nix"
+  local out ws_dir state_dir persist_dir rt_dir
+  local gw1 gw2 gw3 gw1_rc gw2_rc gw3_rc bwrap3 init3 payload3
+  local case_failed=0
+
+  install -d -m 0700 "$case_dir" "$case_dir/ws" "$case_dir/state" "$case_dir/persist/home/.hermes-venv/bin" "$case_dir/rt"
+  ws_dir="$case_dir/ws"
+  state_dir="$case_dir/state"
+  persist_dir="$case_dir/persist"
+  rt_dir="$case_dir/rt"
+
+  cat > "$persist_dir/home/.hermes-venv/bin/python" <<'SH'
+#!/usr/bin/env bash
+echo /tmp
+SH
+  chmod 0755 "$persist_dir/home/.hermes-venv/bin/python"
+
+  cat > "$nix_file" <<'NIX'
+let
+  repo = builtins.getEnv "OCSB_TEST_REPO_ROOT";
+  flake = builtins.getFlake ("path:" + repo);
+  pkgs = import flake.inputs.nixpkgs { system = "x86_64-linux"; };
+  mkSandbox = import (repo + "/lib/mkSandbox.nix") { inherit pkgs; lib = pkgs.lib; };
+  daemonSandbox = mkSandbox {
+    app = {
+      name = "graceful-daemon-fixture";
+      daemon = [
+        {
+          command = ''
+            trap 'printf "DAEMON_GOT_SIGTERM\n" >> /workspace/daemon.log; sleep 0.2; printf "DAEMON_CLEAN_EXIT\n" >> /workspace/daemon.log; exit 0' TERM
+            printf "DAEMON_STARTED\n" >> /workspace/daemon.log
+            sleep 30 &
+            wait
+          '';
+          restart = true;
+        }
+      ];
+    };
+    packages = with pkgs; [ coreutils bash ];
+    workspace = {
+      strategy = "direct";
+      baseDir = ".ocsb";
+      name = "graceful";
+      sandboxDir = "/workspace";
+    };
+    experimental.nixStoreMode = "closure";
+    network.enable = null;
+  };
+  fakeHermesPkg = pkgs.writeShellScriptBin "hermes" ''
+    exec ${pkgs.python3}/bin/python3 -c '
+import os, signal, sys, time
+log = "/home/sandbox/gateway.log"
+def handle(sig, frame):
+    with open(log, "a") as fp:
+        fp.write("GATEWAY_GOT_SIGTERM\n")
+    time.sleep(0.2)
+    with open(log, "a") as fp:
+        fp.write("GATEWAY_CLEAN_EXIT\n")
+    sys.exit(0)
+signal.signal(signal.SIGTERM, handle)
+with open(log, "a") as fp:
+    fp.write(f"GATEWAY_STARTED pid={os.getpid()}\n")
+time.sleep(30)
+' "$@"
+  '';
+  fakeServicePkg = pkgs.writeShellScriptBin "service" ''
+    exec ${pkgs.coreutils}/bin/sleep infinity
+  '';
+  baseTpl = import (repo + "/templates/hermes-agent.nix") {
+    inherit pkgs;
+    hermesAgentPackage = fakeHermesPkg;
+    hermesServicePackage = fakeServicePkg;
+  };
+  hermesBase = mkSandbox ({ pkgs, ... }@args: (baseTpl args) // {
+    experimental.nixStoreMode = "closure";
+  });
+  hermesWrapper = pkgs.callPackage (repo + "/scripts/hermes-wrapper.nix") {
+    mkHermesAgentSandboxBase = hermesBase;
+  };
+in pkgs.symlinkJoin {
+  name = "graceful-stop-fixture-bundle";
+  paths = [ daemonSandbox hermesWrapper ];
+}
+NIX
+
+  out="$(OCSB_TEST_REPO_ROOT="$REPO_ROOT" nix build --no-link --print-out-paths --impure -f "$nix_file")" || return 1
+  out="${out##*$'\n'}"
+
+  # 1. daemonSupervisor sends SIGTERM to background daemons on foreground exit.
+  (cd "$ws_dir" && OCSB_STATE_BASE_DIR="$state_dir" "$out/bin/graceful-daemon-fixture" --overwrite -- bash -c 'sleep 0.5; echo FG_EXIT >> /workspace/daemon.log')
+  if ! grep -Fxq "DAEMON_GOT_SIGTERM" "$ws_dir/daemon.log" || ! grep -Fxq "DAEMON_CLEAN_EXIT" "$ws_dir/daemon.log"; then
+    echo "FAIL: daemonSupervisor did not gracefully SIGTERM background daemon on foreground exit" >&2
+    cat "$ws_dir/daemon.log" >&2 || true
+    case_failed=1
+  fi
+
+  # 2. ocsb-hermes --gateway --replace delivers SIGTERM to sandbox payload instead of SIGKILLing bwrap.
+  XDG_RUNTIME_DIR="$rt_dir" "$out/bin/ocsb-hermes" --persist-dir "$persist_dir" --overwrite --gateway 2>"$case_dir/gw1.err" &
+  gw1=$!
+  for _ in $(seq 1 50); do
+    [[ -f "$persist_dir/home/gateway.log" ]] && grep -q "GATEWAY_STARTED" "$persist_dir/home/gateway.log" && break
+    sleep 0.1
+  done
+
+  XDG_RUNTIME_DIR="$rt_dir" "$out/bin/ocsb-hermes" --persist-dir "$persist_dir" --gateway --replace 2>"$case_dir/gw2.err" &
+  gw2=$!
+  set +e
+  wait "$gw1"
+  gw1_rc=$?
+  set -e
+  for _ in $(seq 1 50); do
+    [[ "$(grep -c 'GATEWAY_STARTED' "$persist_dir/home/gateway.log" 2>/dev/null || echo 0)" -ge 2 ]] && break
+    sleep 0.1
+  done
+
+  # 3. Direct SIGTERM to ocsb-hermes --gateway delivers SIGTERM cleanly.
+  kill -TERM "$gw2"
+  set +e
+  wait "$gw2"
+  gw2_rc=$?
+  set -e
+
+  # 4. Simulated systemd KillMode=control-group (SIGTERM to wrapper + bwrap + init + payload).
+  XDG_RUNTIME_DIR="$rt_dir" "$out/bin/ocsb-hermes" --persist-dir "$persist_dir" --gateway 2>"$case_dir/gw3.err" &
+  gw3=$!
+  for _ in $(seq 1 50); do
+    [[ "$(grep -c 'GATEWAY_STARTED' "$persist_dir/home/gateway.log" 2>/dev/null || echo 0)" -ge 3 ]] && break
+    sleep 0.1
+  done
+  bwrap3="$(pgrep -P "$gw3" -x bwrap || true)"
+  init3="$([[ -n "$bwrap3" ]] && pgrep -P "$bwrap3" -x bwrap || true)"
+  payload3="$([[ -n "$init3" ]] && pgrep -P "$init3" || true)"
+  kill -TERM "$gw3" ${bwrap3:+$bwrap3} ${init3:+$init3} ${payload3:+$payload3} 2>/dev/null || true
+  set +e
+  wait "$gw3"
+  gw3_rc=$?
+  set -e
+
+  if [[ "$gw1_rc" -ne 0 || "$gw2_rc" -ne 0 || "$gw3_rc" -ne 0 ]]; then
+    echo "FAIL: gateway did not exit cleanly (gw1_rc=$gw1_rc gw2_rc=$gw2_rc gw3_rc=$gw3_rc)" >&2
+    cat "$persist_dir/home/gateway.log" >&2 || true
+    case_failed=1
+  fi
+  if [[ "$(grep -c '^GATEWAY_CLEAN_EXIT$' "$persist_dir/home/gateway.log" 2>/dev/null || echo 0)" -ne 3 ]]; then
+    echo "FAIL: expected 3 clean gateway exits across --replace, direct SIGTERM, and cgroup SIGTERM" >&2
+    cat "$persist_dir/home/gateway.log" >&2 || true
+    case_failed=1
+  fi
+
+  if [[ "$case_failed" -ne 0 ]]; then
+    return 1
+  fi
+  echo "PASS[GREEN-gateway-graceful-stop]: daemon_clean=1 replace_clean=1 sigterm_clean=1 cgroup_clean=1"
+}
+
 if [[ "$TEST_CASE" != "all" ]]; then
   case "$TEST_CASE" in
     gateway-reservation)
@@ -1596,6 +1757,9 @@ if [[ "$TEST_CASE" != "all" ]]; then
       ;;
     caller-file-secret)
       caller_file_secret_case
+      ;;
+    gateway-graceful-stop)
+      gateway_graceful_stop_case
       ;;
     *)
       echo "unknown test case: $TEST_CASE" >&2

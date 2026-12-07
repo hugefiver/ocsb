@@ -441,7 +441,7 @@ pkgs.writeShellScriptBin "service" ''
     local start="$2"
     local i
     gateway_assert_unlocked || return 1
-    for ((i = 0; i < 50; i++)); do
+    for ((i = 0; i < 300; i++)); do
       if ! gateway_identity_matches "$pid" "$start"; then
         return 0
       fi

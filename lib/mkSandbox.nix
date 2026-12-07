@@ -165,27 +165,45 @@ let
   appArgs = lib.escapeShellArgs cfg.app.args;
 
   # Daemon supervisor — generated when app.daemon is non-empty.
-  # Runs as PID 1 inside bwrap, managing daemon processes + foreground app.
+  # Manages background daemon processes alongside the foreground app and
+  # delivers SIGTERM to daemons on foreground exit so services can drain
+  # cleanly instead of being SIGKILLed when the PID namespace tears down.
   daemonSupervisor =
     if cfg.app.daemon == []
     then null
     else pkgs.writeShellScript "${cfg.app.name}-supervisor" ''
       set -euo pipefail
 
+      if [[ "''${OCSB_SKIP_DAEMONS:-0}" == "1" ]]; then
+        exec "$@"
+      fi
+
       _DAEMON_PIDS=()
 
       spawn_daemon() {
         local _cmd="$1"
         local _restart="$2"
-        local _pid
-        while true; do
+        local _pid="" _stop=0 _rc=0
+        trap '_stop=1; [[ -n "$_pid" ]] && kill -TERM "$_pid" 2>/dev/null || true' TERM INT HUP
+        while [[ "$_stop" -eq 0 ]]; do
           eval "$_cmd" &
           _pid=$!
           echo "[ocsb] daemon started (pid $_pid): $_cmd" >&2
+          set +e
+          wait "$_pid" 2>/dev/null
+          _rc=$?
+          if [[ "$_stop" -ne 0 ]] && kill -0 "$_pid" 2>/dev/null; then
+            wait "$_pid" 2>/dev/null
+            _rc=$?
+          fi
+          set -e
+          echo "[ocsb] daemon exited (pid $_pid, rc=$_rc), cmd: $_cmd" >&2
+          _pid=""
+          [[ "$_stop" -eq 0 && "$_restart" == "true" ]] || break
+          ${pkgs.coreutils}/bin/sleep 1 &
+          _pid=$!
           wait "$_pid" 2>/dev/null || true
-          echo "[ocsb] daemon exited (pid $_pid, rc=$?), cmd: $_cmd" >&2
-          [[ "$_restart" == "true" ]] || break
-          ${pkgs.coreutils}/bin/sleep 1
+          _pid=""
         done
       }
 
@@ -194,7 +212,29 @@ let
       _DAEMON_PIDS+=($!)
       '') cfg.app.daemon}
 
-      exec "$@"
+      set +e
+      "$@"
+      _APP_RC=$?
+      set -e
+
+      for _dpid in "''${_DAEMON_PIDS[@]}"; do
+        kill -TERM "$_dpid" 2>/dev/null || true
+      done
+      _WAIT_TICKS=0
+      while [[ $_WAIT_TICKS -lt 300 ]]; do
+        _ANY_ALIVE=0
+        for _dpid in "''${_DAEMON_PIDS[@]}"; do
+          if kill -0 "$_dpid" 2>/dev/null; then
+            _ANY_ALIVE=1
+            break
+          fi
+        done
+        [[ $_ANY_ALIVE -eq 0 ]] && break
+        ${pkgs.coreutils}/bin/sleep 0.1
+        _WAIT_TICKS=$((_WAIT_TICKS + 1))
+      done
+
+      exit "$_APP_RC"
     '';
 
   # PATH inside sandbox: the app directory has deterministic priority, followed

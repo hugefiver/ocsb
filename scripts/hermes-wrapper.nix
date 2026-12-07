@@ -219,10 +219,37 @@ pkgs.writeShellScriptBin "ocsb-hermes" ''
     return 1
   }
 
+  resolve_sandbox_payload_pid() {
+    local _bwrap_pid="$1"
+    local _uid _cand _cand_uid _init_pid _payload_pid
+    local -a _init_candidates=() _payload_candidates=() _raw=()
+    _uid="$(${pkgs.coreutils}/bin/id -u)" || return 1
+
+    mapfile -t _raw < <(${pkgs.procps}/bin/pgrep -P "$_bwrap_pid" -x bwrap 2>/dev/null || true)
+    for _cand in "''${_raw[@]}"; do
+      [[ "$_cand" =~ ^[1-9][0-9]*$ ]] || continue
+      _cand_uid="$(${pkgs.coreutils}/bin/stat -c %u -- "/proc/$_cand" 2>/dev/null || true)"
+      [[ "$_cand_uid" == "$_uid" ]] && _init_candidates+=("$_cand")
+    done
+    [[ ''${#_init_candidates[@]} -eq 1 ]] || return 1
+    _init_pid="''${_init_candidates[0]}"
+
+    _raw=()
+    mapfile -t _raw < <(${pkgs.procps}/bin/pgrep -P "$_init_pid" 2>/dev/null || true)
+    for _cand in "''${_raw[@]}"; do
+      [[ "$_cand" =~ ^[1-9][0-9]*$ ]] || continue
+      _cand_uid="$(${pkgs.coreutils}/bin/stat -c %u -- "/proc/$_cand" 2>/dev/null || true)"
+      [[ "$_cand_uid" == "$_uid" ]] && _payload_candidates+=("$_cand")
+    done
+    [[ ''${#_payload_candidates[@]} -eq 1 ]] || return 1
+    _payload_pid="''${_payload_candidates[0]}"
+    printf '%s\n' "$_payload_pid"
+  }
+
   replace_running_sandbox() {
     local _record="$1"
     local _instance="$2"
-    local _pid _start _record_line _current_start _current_uid _current_comm _current_exe _i
+    local _pid _start _record_line _current_start _current_uid _current_comm _current_exe _payload_pid _i
 
     if ! ocsb_validate_process_record "$_record" "$_instance"; then
       refuse_replace "invalid process record: $_record"
@@ -256,6 +283,7 @@ pkgs.writeShellScriptBin "ocsb-hermes" ''
       refuse_replace "recorded PID $_pid is not the expected bwrap executable"
       return 1
     fi
+    _payload_pid="$(resolve_sandbox_payload_pid "$_pid" 2>/dev/null || true)"
     _current_start="$(ocsb_proc_start_time "$_pid")" || {
       refuse_replace "cannot revalidate start time for recorded PID $_pid"
       return 1
@@ -264,12 +292,22 @@ pkgs.writeShellScriptBin "ocsb-hermes" ''
       refuse_replace "recorded PID $_pid start time changed before signalling"
       return 1
     fi
-    if ! kill "$_pid"; then
+    # Signal the sandbox payload (PID 2 inside pidns) directly rather than outer
+    # bwrap: bwrap does not forward SIGTERM and --die-with-parent would SIGKILL
+    # the gateway mid-turn, leaving sessions fenced in unknown_execution.
+    if [[ -n "$_payload_pid" ]]; then
+      if ! kill -TERM "$_payload_pid" 2>/dev/null; then
+        if kill -0 "$_pid" 2>/dev/null && ! kill -TERM "$_pid" 2>/dev/null; then
+          refuse_replace "failed to signal recorded PID $_pid"
+          return 1
+        fi
+      fi
+    elif ! kill -TERM "$_pid"; then
       refuse_replace "failed to signal recorded PID $_pid"
       return 1
     fi
 
-    for ((_i=0; _i<50; _i++)); do
+    for ((_i=0; _i<300; _i++)); do
       if ! kill -0 "$_pid" 2>/dev/null; then
         if ! ocsb_remove_matching_process_record "$_record" "$_record_line"; then
           refuse_replace "record changed while waiting for PID $_pid to exit"
@@ -288,7 +326,7 @@ pkgs.writeShellScriptBin "ocsb-hermes" ''
       ${pkgs.coreutils}/bin/sleep 0.1
     done
 
-    refuse_replace "recorded PID $_pid did not exit within five seconds"
+    refuse_replace "recorded PID $_pid did not exit within thirty seconds"
     return 1
   }
 
@@ -476,6 +514,69 @@ pkgs.writeShellScriptBin "ocsb-hermes" ''
   export OCSB_STATE_BASE_DIR="$PERSIST_DIR/state"
   export OCSB_HERMES_NO_GATEWAY="$NO_GATEWAY"
   append_forward_env_name OCSB_HERMES_NO_GATEWAY
+  if [[ "$NO_GATEWAY" -eq 1 ]]; then
+    export OCSB_SKIP_DAEMONS=1
+    append_forward_env_name OCSB_SKIP_DAEMONS
+  fi
+
+  if [[ "$GATEWAY_MODE" -eq 1 && "$SHELL_MODE" -eq 0 ]]; then
+    # Ignore SIGTERM in bwrap (inherited SIG_IGN) so systemd KillMode=control-group
+    # or direct SIGTERM does not kill bwrap and trigger --die-with-parent SIGKILL
+    # before Hermes drains. Hermes installs its own SIGTERM handler.
+    _GATEWAY_STOPPING=0
+    _GATEWAY_SIGNAL_SENT=0
+    _GATEWAY_SANDBOX_PID=""
+
+    forward_gateway_term() {
+      _GATEWAY_STOPPING=1
+      if [[ "$_GATEWAY_SIGNAL_SENT" -eq 0 && -n "$_GATEWAY_SANDBOX_PID" ]] && kill -0 "$_GATEWAY_SANDBOX_PID" 2>/dev/null; then
+        local _target=""
+        if _target="$(resolve_sandbox_payload_pid "$_GATEWAY_SANDBOX_PID" 2>/dev/null)" && [[ -n "$_target" ]]; then
+          _GATEWAY_SIGNAL_SENT=1
+          kill -TERM "$_target" 2>/dev/null || true
+        fi
+      fi
+    }
+
+    trap 'forward_gateway_term' TERM INT HUP
+
+    (
+      trap "" TERM
+      exec ${mkHermesAgentSandboxBase}/bin/hermes-agent \
+        --ro "$API_KEYS_ENV_FILE_HOST:$API_KEYS_ENV_FILE_SANDBOX" \
+        "''${FILTERED_ARGS[@]}"
+    ) &
+    _GATEWAY_SANDBOX_PID=$!
+
+    _GATEWAY_RC=0
+    while true; do
+      set +e
+      wait "$_GATEWAY_SANDBOX_PID"
+      _GATEWAY_RC=$?
+      set -e
+      if ! kill -0 "$_GATEWAY_SANDBOX_PID" 2>/dev/null; then
+        break
+      fi
+      if [[ "$_GATEWAY_STOPPING" -eq 1 && "$_GATEWAY_SIGNAL_SENT" -eq 0 ]]; then
+        _WAIT_PAYLOAD=0
+        while [[ $_WAIT_PAYLOAD -lt 50 ]] && kill -0 "$_GATEWAY_SANDBOX_PID" 2>/dev/null; do
+          _target="$(resolve_sandbox_payload_pid "$_GATEWAY_SANDBOX_PID" 2>/dev/null || true)"
+          if [[ -n "$_target" ]]; then
+            _GATEWAY_SIGNAL_SENT=1
+            kill -TERM "$_target" 2>/dev/null || true
+            break
+          fi
+          ${pkgs.coreutils}/bin/sleep 0.1
+          _WAIT_PAYLOAD=$((_WAIT_PAYLOAD + 1))
+        done
+        if [[ "$_GATEWAY_SIGNAL_SENT" -eq 0 ]] && kill -0 "$_GATEWAY_SANDBOX_PID" 2>/dev/null; then
+          _GATEWAY_SIGNAL_SENT=1
+          kill -INT "$_GATEWAY_SANDBOX_PID" 2>/dev/null || true
+        fi
+      fi
+    done
+    exit "$_GATEWAY_RC"
+  fi
 
   exec ${mkHermesAgentSandboxBase}/bin/hermes-agent \
     --ro "$API_KEYS_ENV_FILE_HOST:$API_KEYS_ENV_FILE_SANDBOX" \
