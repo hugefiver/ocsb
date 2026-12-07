@@ -70,7 +70,7 @@ Root AGENTS.md is sufficient for now: the repo is small and the complex behavior
 
 ## HERMES AGENT CONTRACT
 
-- Hermes package source is upstream flake output `hermes-agent.packages.${system}.default`; its `nixpkgs` input follows ocsb's root `nixpkgs`; do NOT import/evaluate upstream `nixosModules.default` into ocsb modules.
+- Hermes package source is upstream flake output `hermes-agent.packages.${system}.default`; keep its upstream locked `nixpkgs` (do NOT set `inputs.nixpkgs.follows = "nixpkgs"` because upstream `nix/pm-packages.nix` patches `patchelf` against its locked version); do NOT import/evaluate upstream `nixosModules.default` into ocsb modules.
 - Wrapper binary is `ocsb-hermes`; flake package alias is `hermes-agent-sandbox`.
 - Default persist dir is `~/.cache/ocsb/hermes-agent/`; override via `OCSB_HERMES_AGENT_PERSIST_DIR` or `--persist-dir`.
 - Wrapper must `cd "$PERSIST_DIR/home"` before launching the inner sandbox and export `OCSB_STATE_BASE_DIR="$PERSIST_DIR/state"`, so direct workspace maps `$PERSIST_DIR/home` to `/home/sandbox`; do not create a separate persist `workspace/` tree.

@@ -374,7 +374,7 @@ HERMES_SERVICE_TEXT="$(cat "$REPO_ROOT/lib/hermes-service.nix")"
 HERMES_WRAPPER_TEXT="$(cat "$REPO_ROOT/scripts/hermes-wrapper.nix")"
 HERMES_TEMPLATE_TEXT="$(cat "$REPO_ROOT/templates/hermes-agent.nix")"
 HERMES_NIX_CONFIG_TEMPLATE_TEXT="$(cat "$REPO_ROOT/templates/hermes-agent-nix-config.nix")"
-assert_contains "source: hermes input points at Hermes Agent v0.23.5 tag" "$FLAKE_TEXT" 'github:NousResearch/hermes-agent/v0.23.5'
+assert_contains "source: hermes input points at Hermes Agent v0.23.6 tag" "$FLAKE_TEXT" 'github:NousResearch/hermes-agent/v0.23.6'
 assert_contains "source: flake imports extracted service helper" "$FLAKE_TEXT" 'import ./lib/hermes-service.nix'
 assert_contains "source: helper package defines service binary" "$HERMES_SERVICE_TEXT" 'writeShellScriptBin "service"'
 assert_contains "source: service command documents gateway actions" "$HERMES_SERVICE_TEXT" 'service gateway start|stop|restart|status'

@@ -3,10 +3,9 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    hermes-agent = {
-      url = "github:NousResearch/hermes-agent/v0.23.5";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
+    # Keep upstream's locked nixpkgs so hermes-agent's nix/pm-packages.nix
+    # patchelf patch stays aligned with the patchelf version it targets.
+    hermes-agent.url = "github:NousResearch/hermes-agent/v0.23.6";
 
     # Track ironclaw releases. The "latest" alias (`ironclaw-src`) points at the
     # newest tag we ship; retained older releases are pinned independently and
