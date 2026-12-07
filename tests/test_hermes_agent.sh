@@ -400,9 +400,12 @@ done
 assert_contains "source: caller file plus explicit secret env is rejected" "$HERMES_WRAPPER_TEXT" 'secret names cannot be combined with --api-keys-env-file'
 assert_contains "source: caller file refusal tells users to merge secret names" "$HERMES_WRAPPER_TEXT" 'merge $_API_KEYS_ENV_NAMES_LIST into --api-keys-env-file'
 assert_contains "source: wrapper resolves sandbox payload pid for graceful stop" "$HERMES_WRAPPER_TEXT" 'resolve_sandbox_payload_pid'
+assert_contains "source: wrapper matches inner PID 2 via NSpid" "$HERMES_WRAPPER_TEXT" 'NSpid:'
 assert_contains "source: wrapper forwards SIGTERM in gateway mode" "$HERMES_WRAPPER_TEXT" 'forward_gateway_term'
+assert_contains "source: wrapper masks TERM INT HUP on gateway bwrap" "$HERMES_WRAPPER_TEXT" 'trap "" TERM INT HUP'
+assert_contains "source: wrapper defaults HERMES_RESTART_DRAIN_TIMEOUT" "$HERMES_WRAPPER_TEXT" 'export HERMES_RESTART_DRAIN_TIMEOUT="25"'
 assert_contains "source: wrapper skips background daemons when NO_GATEWAY=1" "$HERMES_WRAPPER_TEXT" 'export OCSB_SKIP_DAEMONS=1'
-assert_contains "source: service helper waits 30s before SIGKILL escalation" "$HERMES_SERVICE_TEXT" 'for ((i = 0; i < 300; i++)); do'
+assert_contains "source: service helper waits 60s before SIGKILL escalation" "$HERMES_SERVICE_TEXT" 'for ((i = 0; i < 600; i++)); do'
 
 if [[ "$SOURCE_ONLY" == "1" ]]; then
   echo ""
@@ -1591,7 +1594,8 @@ gateway_graceful_stop_case() {
   local case_dir="$TMPDIR/gateway-graceful-stop"
   local nix_file="$case_dir/fixture.nix"
   local out ws_dir state_dir persist_dir rt_dir
-  local gw1 gw2 gw3 gw1_rc gw2_rc gw3_rc bwrap3 init3 payload3
+  local gw1 gw2 gw3 gw4 gw1_rc gw2_rc gw3_rc gw4_rc bwrap3 init3 payload3 bwrap4 init4
+  local sup_run sup_init sup_pid2 sup_rc
   local case_failed=0
 
   install -d -m 0700 "$case_dir" "$case_dir/ws" "$case_dir/state" "$case_dir/persist/home/.hermes-venv/bin" "$case_dir/rt"
@@ -1639,7 +1643,10 @@ let
   };
   fakeHermesPkg = pkgs.writeShellScriptBin "hermes" ''
     exec ${pkgs.python3}/bin/python3 -c '
-import os, signal, sys, time
+import os, signal, subprocess, sys, time
+if "--print-drain" in sys.argv[1:]:
+    print(os.environ.get("HERMES_RESTART_DRAIN_TIMEOUT", "unset"))
+    sys.exit(0)
 log = "/home/sandbox/gateway.log"
 def handle(sig, frame):
     with open(log, "a") as fp:
@@ -1649,8 +1656,15 @@ def handle(sig, frame):
         fp.write("GATEWAY_CLEAN_EXIT\n")
     sys.exit(0)
 signal.signal(signal.SIGTERM, handle)
+# Double-fork an orphan child so it is reparented to PID 1 inside bwrap.
+pid = os.fork()
+if pid == 0:
+    subprocess.Popen(["${pkgs.coreutils}/bin/sleep", "30"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    os._exit(0)
+os.waitpid(pid, 0)
+drain = os.environ.get("HERMES_RESTART_DRAIN_TIMEOUT", "unset")
 with open(log, "a") as fp:
-    fp.write(f"GATEWAY_STARTED pid={os.getpid()}\n")
+    fp.write(f"GATEWAY_STARTED pid={os.getpid()} drain={drain}\n")
 time.sleep(30)
 ' "$@"
   '';
@@ -1677,10 +1691,65 @@ NIX
   out="$(OCSB_TEST_REPO_ROOT="$REPO_ROOT" nix build --no-link --print-out-paths --impure -f "$nix_file")" || return 1
   out="${out##*$'\n'}"
 
-  # 1. daemonSupervisor sends SIGTERM to background daemons on foreground exit.
-  (cd "$ws_dir" && OCSB_STATE_BASE_DIR="$state_dir" "$out/bin/graceful-daemon-fixture" --overwrite -- bash -c 'sleep 0.5; echo FG_EXIT >> /workspace/daemon.log')
+  # 1. daemonSupervisor sends SIGTERM to background daemons on foreground exit,
+  # preserves SIGINT for foreground app, and forwards SIGTERM cleanly when signaled.
+  (cd "$ws_dir" && OCSB_STATE_BASE_DIR="$state_dir" "$out/bin/graceful-daemon-fixture" --overwrite -- bash -c '
+    sigign=""
+    while IFS= read -r _l; do
+      if [[ "$_l" == SigIgn:* ]]; then
+        sigign="${_l#SigIgn:}"
+        sigign="${sigign#"${sigign%%[![:space:]]*}"}"
+        break
+      fi
+    done < /proc/self/status
+    printf "FG_SIGIGN=%s\n" "$sigign" >> /workspace/daemon.log
+    sleep 0.5
+    echo FG_EXIT >> /workspace/daemon.log
+  ')
   if ! grep -Fxq "DAEMON_GOT_SIGTERM" "$ws_dir/daemon.log" || ! grep -Fxq "DAEMON_CLEAN_EXIT" "$ws_dir/daemon.log"; then
     echo "FAIL: daemonSupervisor did not gracefully SIGTERM background daemon on foreground exit" >&2
+    cat "$ws_dir/daemon.log" >&2 || true
+    case_failed=1
+  fi
+  local fg_sigign
+  fg_sigign="$(sed -n 's/^FG_SIGIGN=//p' "$ws_dir/daemon.log" | tail -n 1)"
+  if [[ -z "$fg_sigign" ]] || (( (16#$fg_sigign & 2) != 0 )); then
+    echo "FAIL: daemonSupervisor left foreground SIGINT ignored (SigIgn=${fg_sigign:-empty})" >&2
+    cat "$ws_dir/daemon.log" >&2 || true
+    case_failed=1
+  fi
+
+  : > "$ws_dir/daemon.log"
+  (cd "$ws_dir" && exec env OCSB_STATE_BASE_DIR="$state_dir" "$out/bin/graceful-daemon-fixture" --continue -- bash -c '
+    trap "echo FG_GOT_SIGTERM >> /workspace/daemon.log; exit 0" TERM
+    echo FG_STARTED >> /workspace/daemon.log
+    sleep 30 &
+    wait
+  ') &
+  sup_run=$!
+  for _ in $(seq 1 50); do
+    [[ -f "$ws_dir/daemon.log" ]] && grep -Fxq "DAEMON_STARTED" "$ws_dir/daemon.log" && grep -Fxq "FG_STARTED" "$ws_dir/daemon.log" && break
+    sleep 0.1
+  done
+  sup_init="$(pgrep -P "$sup_run" -x bwrap || true)"
+  sup_pid2=""
+  if [[ -n "$sup_init" ]]; then
+    for _c in $(pgrep -P "$sup_init" || true); do
+      if [[ "$(awk '/^NSpid:/ {print $NF; exit}' "/proc/$_c/status" 2>/dev/null || true)" == "2" ]]; then
+        sup_pid2="$_c"
+        break
+      fi
+    done
+  fi
+  if [[ -n "$sup_pid2" ]]; then
+    kill -TERM "$sup_pid2" 2>/dev/null || true
+  fi
+  set +e
+  wait "$sup_run"
+  sup_rc=$?
+  set -e
+  if [[ "$sup_rc" -ne 0 ]] || ! grep -Fxq "FG_GOT_SIGTERM" "$ws_dir/daemon.log" || ! grep -Fxq "DAEMON_GOT_SIGTERM" "$ws_dir/daemon.log" || ! grep -Fxq "DAEMON_CLEAN_EXIT" "$ws_dir/daemon.log"; then
+    echo "FAIL: daemonSupervisor did not gracefully stop foreground + daemon on SIGTERM (rc=$sup_rc pid2=${sup_pid2:-none})" >&2
     cat "$ws_dir/daemon.log" >&2 || true
     case_failed=1
   fi
@@ -1720,28 +1789,72 @@ NIX
   done
   bwrap3="$(pgrep -P "$gw3" -x bwrap || true)"
   init3="$([[ -n "$bwrap3" ]] && pgrep -P "$bwrap3" -x bwrap || true)"
-  payload3="$([[ -n "$init3" ]] && pgrep -P "$init3" || true)"
+  payload3=""
+  if [[ -n "$init3" ]]; then
+    for _c in $(pgrep -P "$init3" || true); do
+      if [[ "$(awk '/^NSpid:/ {print $NF; exit}' "/proc/$_c/status" 2>/dev/null || true)" == "2" ]]; then
+        payload3="$_c"
+        break
+      fi
+    done
+  fi
   kill -TERM "$gw3" ${bwrap3:+$bwrap3} ${init3:+$init3} ${payload3:+$payload3} 2>/dev/null || true
   set +e
   wait "$gw3"
   gw3_rc=$?
   set -e
 
-  if [[ "$gw1_rc" -ne 0 || "$gw2_rc" -ne 0 || "$gw3_rc" -ne 0 ]]; then
-    echo "FAIL: gateway did not exit cleanly (gw1_rc=$gw1_rc gw2_rc=$gw2_rc gw3_rc=$gw3_rc)" >&2
+  # 5. Simulated terminal Ctrl+C (SIGINT to wrapper + outer bwrap + inner bwrap).
+  # Restore SIGINT to SIG_DFL on the wrapper so the background launch matches an interactive terminal.
+  XDG_RUNTIME_DIR="$rt_dir" env --default-signal=INT "$out/bin/ocsb-hermes" --persist-dir "$persist_dir" --gateway 2>"$case_dir/gw4.err" &
+  gw4=$!
+  for _ in $(seq 1 50); do
+    [[ "$(grep -c 'GATEWAY_STARTED' "$persist_dir/home/gateway.log" 2>/dev/null || echo 0)" -ge 4 ]] && break
+    sleep 0.1
+  done
+  bwrap4="$(pgrep -P "$gw4" -x bwrap || true)"
+  init4="$([[ -n "$bwrap4" ]] && pgrep -P "$bwrap4" -x bwrap || true)"
+  kill -INT "$gw4" ${bwrap4:+$bwrap4} ${init4:+$init4} 2>/dev/null || true
+  set +e
+  wait "$gw4"
+  gw4_rc=$?
+  set -e
+
+  if [[ "$gw1_rc" -ne 0 || "$gw2_rc" -ne 0 || "$gw3_rc" -ne 0 || "$gw4_rc" -ne 0 ]]; then
+    echo "FAIL: gateway did not exit cleanly (gw1_rc=$gw1_rc gw2_rc=$gw2_rc gw3_rc=$gw3_rc gw4_rc=$gw4_rc)" >&2
     cat "$persist_dir/home/gateway.log" >&2 || true
     case_failed=1
   fi
-  if [[ "$(grep -c '^GATEWAY_CLEAN_EXIT$' "$persist_dir/home/gateway.log" 2>/dev/null || echo 0)" -ne 3 ]]; then
-    echo "FAIL: expected 3 clean gateway exits across --replace, direct SIGTERM, and cgroup SIGTERM" >&2
+  if [[ "$(grep -c '^GATEWAY_CLEAN_EXIT$' "$persist_dir/home/gateway.log" 2>/dev/null || echo 0)" -ne 4 ]]; then
+    echo "FAIL: expected 4 clean gateway exits across --replace, direct SIGTERM, cgroup SIGTERM, and process-group SIGINT" >&2
     cat "$persist_dir/home/gateway.log" >&2 || true
+    case_failed=1
+  fi
+  if ! grep -Fq 'drain=25' "$persist_dir/home/gateway.log"; then
+    echo "FAIL: default HERMES_RESTART_DRAIN_TIMEOUT=25 was not propagated to gateway" >&2
+    cat "$persist_dir/home/gateway.log" >&2 || true
+    case_failed=1
+  fi
+
+  # 6. HERMES_RESTART_DRAIN_TIMEOUT override precedence: config.yaml and explicit --env.
+  local cfg_drain_out env_drain_out
+  mkdir -p "$persist_dir/home/.hermes"
+  printf 'agent:\n  restart_drain_timeout: 0\n' > "$persist_dir/home/.hermes/config.yaml"
+  cfg_drain_out="$(XDG_RUNTIME_DIR="$rt_dir" "$out/bin/ocsb-hermes" --persist-dir "$persist_dir" --no-gateway -- --print-drain 2>/dev/null || true)"
+  if [[ "$cfg_drain_out" != "unset" ]]; then
+    echo "FAIL: wrapper overrode config.yaml restart_drain_timeout (got '$cfg_drain_out')" >&2
+    case_failed=1
+  fi
+  env_drain_out="$(XDG_RUNTIME_DIR="$rt_dir" "$out/bin/ocsb-hermes" --persist-dir "$persist_dir" --no-gateway --env HERMES_RESTART_DRAIN_TIMEOUT=12 -- --print-drain 2>/dev/null || true)"
+  if [[ "$env_drain_out" != "12" ]]; then
+    echo "FAIL: wrapper did not preserve explicit --env HERMES_RESTART_DRAIN_TIMEOUT=12 (got '$env_drain_out')" >&2
     case_failed=1
   fi
 
   if [[ "$case_failed" -ne 0 ]]; then
     return 1
   fi
-  echo "PASS[GREEN-gateway-graceful-stop]: daemon_clean=1 replace_clean=1 sigterm_clean=1 cgroup_clean=1"
+  echo "PASS[GREEN-gateway-graceful-stop]: daemon_clean=1 daemon_sigterm=1 replace_clean=1 sigterm_clean=1 cgroup_clean=1 sigint_clean=1 drain_default=25"
 }
 
 if [[ "$TEST_CASE" != "all" ]]; then

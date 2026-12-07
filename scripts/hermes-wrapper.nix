@@ -16,6 +16,7 @@ pkgs.writeShellScriptBin "ocsb-hermes" ''
   NO_GATEWAY=0
   GATEWAY_MODE=0
   REPLACE_MODE=0
+  HAS_DRAIN_TIMEOUT_ENV=0
   HERMES_WORKSPACE_NAME="hermes-agent"
 
   ${runtimeProcess.shellHelpers}
@@ -221,8 +222,8 @@ pkgs.writeShellScriptBin "ocsb-hermes" ''
 
   resolve_sandbox_payload_pid() {
     local _bwrap_pid="$1"
-    local _uid _cand _cand_uid _init_pid _payload_pid
-    local -a _init_candidates=() _payload_candidates=() _raw=()
+    local _uid _cand _cand_uid _init_pid _payload_pid _line _nspid_rest _inner_pid
+    local -a _init_candidates=() _payload_candidates=() _pid2_candidates=() _raw=()
     _uid="$(${pkgs.coreutils}/bin/id -u)" || return 1
 
     mapfile -t _raw < <(${pkgs.procps}/bin/pgrep -P "$_bwrap_pid" -x bwrap 2>/dev/null || true)
@@ -239,8 +240,26 @@ pkgs.writeShellScriptBin "ocsb-hermes" ''
     for _cand in "''${_raw[@]}"; do
       [[ "$_cand" =~ ^[1-9][0-9]*$ ]] || continue
       _cand_uid="$(${pkgs.coreutils}/bin/stat -c %u -- "/proc/$_cand" 2>/dev/null || true)"
-      [[ "$_cand_uid" == "$_uid" ]] && _payload_candidates+=("$_cand")
+      [[ "$_cand_uid" == "$_uid" ]] || continue
+      _payload_candidates+=("$_cand")
+      # Inside bwrap --unshare-pid, reparented orphans become direct children of
+      # PID 1 (_init_pid), while the sandbox payload always holds inner PID 2.
+      _inner_pid=""
+      if [[ -r "/proc/$_cand/status" ]]; then
+        while IFS= read -r _line; do
+          if [[ "$_line" == NSpid:* ]]; then
+            _nspid_rest="$(trim_ascii_whitespace "''${_line#NSpid:}")"
+            _inner_pid="''${_nspid_rest##*[[:space:]]}"
+            break
+          fi
+        done < "/proc/$_cand/status"
+      fi
+      [[ "$_inner_pid" == "2" ]] && _pid2_candidates+=("$_cand")
     done
+    if [[ ''${#_pid2_candidates[@]} -eq 1 ]]; then
+      printf '%s\n' "''${_pid2_candidates[0]}"
+      return 0
+    fi
     [[ ''${#_payload_candidates[@]} -eq 1 ]] || return 1
     _payload_pid="''${_payload_candidates[0]}"
     printf '%s\n' "$_payload_pid"
@@ -307,7 +326,7 @@ pkgs.writeShellScriptBin "ocsb-hermes" ''
       return 1
     fi
 
-    for ((_i=0; _i<300; _i++)); do
+    for ((_i=0; _i<600; _i++)); do
       if ! kill -0 "$_pid" 2>/dev/null; then
         if ! ocsb_remove_matching_process_record "$_record" "$_record_line"; then
           refuse_replace "record changed while waiting for PID $_pid to exit"
@@ -326,7 +345,7 @@ pkgs.writeShellScriptBin "ocsb-hermes" ''
       ${pkgs.coreutils}/bin/sleep 0.1
     done
 
-    refuse_replace "recorded PID $_pid did not exit within thirty seconds"
+    refuse_replace "recorded PID $_pid did not exit within sixty seconds"
     return 1
   }
 
@@ -401,6 +420,9 @@ pkgs.writeShellScriptBin "ocsb-hermes" ''
         fi
 
         export "$_ENV_NAME=$_ENV_VALUE"
+        if [[ "$_ENV_NAME" == "HERMES_RESTART_DRAIN_TIMEOUT" ]]; then
+          HAS_DRAIN_TIMEOUT_ENV=1
+        fi
         if ! is_hermes_secret_like_env_name "$_ENV_NAME"; then
           FILTERED_ARGS+=("$1" "$2")
         else
@@ -444,9 +466,11 @@ pkgs.writeShellScriptBin "ocsb-hermes" ''
   if [[ "$GATEWAY_MODE" -eq 1 ]]; then
     NO_GATEWAY=1  # template side: don't start background gateway
     if [[ "$SHELL_MODE" -eq 0 ]]; then
-      # Foreground gateway as sole process (systemd-friendly).
+      # Foreground gateway as sole process (systemd-friendly). Reset signals
+      # that the outer bwrap wrapper masked with SIG_IGN so Hermes receives
+      # SIGTERM/SIGINT cleanly even during early startup.
       export OCSB_EXEC_OVERRIDE=1
-      FILTERED_ARGS+=(-- hermes gateway run --replace)
+      FILTERED_ARGS+=(-- env --default-signal=TERM,INT,HUP hermes gateway run --replace)
     fi
   fi
 
@@ -519,10 +543,21 @@ pkgs.writeShellScriptBin "ocsb-hermes" ''
     append_forward_env_name OCSB_SKIP_DAEMONS
   fi
 
+  # Upstream Hermes defaults agent.restart_drain_timeout to 0, interrupting
+  # active turns immediately on SIGTERM and fencing them unknown_execution on
+  # restart. Provide a 25s drain default unless overridden via env or config.
+  if [[ "$HAS_DRAIN_TIMEOUT_ENV" -eq 0 ]] && \
+     [[ ",''${OCSB_FORWARD_ENV:-}," != *",HERMES_RESTART_DRAIN_TIMEOUT,"* ]] && \
+     ! { [[ -r "$PERSIST_DIR/home/.hermes/config.yaml" ]] && \
+         ${pkgs.gnugrep}/bin/grep -Eq '^[[:space:]]*restart_drain_timeout[[:space:]]*:' "$PERSIST_DIR/home/.hermes/config.yaml"; }; then
+    export HERMES_RESTART_DRAIN_TIMEOUT="25"
+    append_forward_env_name HERMES_RESTART_DRAIN_TIMEOUT
+  fi
+
   if [[ "$GATEWAY_MODE" -eq 1 && "$SHELL_MODE" -eq 0 ]]; then
-    # Ignore SIGTERM in bwrap (inherited SIG_IGN) so systemd KillMode=control-group
-    # or direct SIGTERM does not kill bwrap and trigger --die-with-parent SIGKILL
-    # before Hermes drains. Hermes installs its own SIGTERM handler.
+    # Ignore TERM/INT/HUP in bwrap (inherited SIG_IGN) so systemd
+    # KillMode=control-group, Ctrl+C, or direct signals do not kill bwrap and
+    # trigger --die-with-parent SIGKILL before Hermes drains.
     _GATEWAY_STOPPING=0
     _GATEWAY_SIGNAL_SENT=0
     _GATEWAY_SANDBOX_PID=""
@@ -541,7 +576,7 @@ pkgs.writeShellScriptBin "ocsb-hermes" ''
     trap 'forward_gateway_term' TERM INT HUP
 
     (
-      trap "" TERM
+      trap "" TERM INT HUP
       exec ${mkHermesAgentSandboxBase}/bin/hermes-agent \
         --ro "$API_KEYS_ENV_FILE_HOST:$API_KEYS_ENV_FILE_SANDBOX" \
         "''${FILTERED_ARGS[@]}"
@@ -571,7 +606,7 @@ pkgs.writeShellScriptBin "ocsb-hermes" ''
         done
         if [[ "$_GATEWAY_SIGNAL_SENT" -eq 0 ]] && kill -0 "$_GATEWAY_SANDBOX_PID" 2>/dev/null; then
           _GATEWAY_SIGNAL_SENT=1
-          kill -INT "$_GATEWAY_SANDBOX_PID" 2>/dev/null || true
+          kill -KILL "$_GATEWAY_SANDBOX_PID" 2>/dev/null || true
         fi
       fi
     done

@@ -184,7 +184,7 @@ let
         local _cmd="$1"
         local _restart="$2"
         local _pid="" _stop=0 _rc=0
-        trap '_stop=1; [[ -n "$_pid" ]] && kill -TERM "$_pid" 2>/dev/null || true' TERM INT HUP
+        trap 'if [[ "$_stop" -eq 0 ]]; then _stop=1; [[ -n "$_pid" ]] && kill -TERM "$_pid" 2>/dev/null || true; fi' TERM INT HUP
         while [[ "$_stop" -eq 0 ]]; do
           eval "$_cmd" &
           _pid=$!
@@ -212,16 +212,43 @@ let
       _DAEMON_PIDS+=($!)
       '') cfg.app.daemon}
 
-      set +e
-      "$@"
-      _APP_RC=$?
-      set -e
+      _FG_PID=""
+      _DAEMONS_SIGNALED=0
+      _signal_daemons_once() {
+        if [[ "$_DAEMONS_SIGNALED" -eq 0 ]]; then
+          _DAEMONS_SIGNALED=1
+          for _dpid in "''${_DAEMON_PIDS[@]}"; do
+            kill -TERM "$_dpid" 2>/dev/null || true
+          done
+        fi
+      }
+      _stop_supervisor() {
+        if [[ -n "$_FG_PID" ]] && kill -0 "$_FG_PID" 2>/dev/null; then
+          kill -TERM "$_FG_PID" 2>/dev/null || true
+        fi
+        _signal_daemons_once
+      }
+      trap ':' INT
+      trap '_stop_supervisor' TERM HUP
 
-      for _dpid in "''${_DAEMON_PIDS[@]}"; do
-        kill -TERM "$_dpid" 2>/dev/null || true
+      ${pkgs.coreutils}/bin/env --default-signal=INT,QUIT "$@" <&0 &
+      _FG_PID=$!
+
+      _APP_RC=0
+      while true; do
+        set +e
+        wait "$_FG_PID"
+        _APP_RC=$?
+        set -e
+        if ! kill -0 "$_FG_PID" 2>/dev/null; then
+          break
+        fi
       done
+      _FG_PID=""
+
+      _signal_daemons_once
       _WAIT_TICKS=0
-      while [[ $_WAIT_TICKS -lt 300 ]]; do
+      while [[ $_WAIT_TICKS -lt 600 ]]; do
         _ANY_ALIVE=0
         for _dpid in "''${_DAEMON_PIDS[@]}"; do
           if kill -0 "$_dpid" 2>/dev/null; then
