@@ -3,9 +3,10 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    # Keep upstream's locked nixpkgs so hermes-agent's nix/pm-packages.nix
-    # patchelf patch stays aligned with the patchelf version it targets.
-    hermes-agent.url = "github:NousResearch/hermes-agent/v0.23.6";
+    hermes-agent = {
+      url = "github:NousResearch/hermes-agent/v0.23.6";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
 
     # Track ironclaw releases. The "latest" alias (`ironclaw-src`) points at the
     # newest tag we ship; retained older releases are pinned independently and
@@ -81,7 +82,28 @@
             dssbModule = self.nixModules.dssb;
           };
 
-          hermesAgentPackage = hermes-agent.packages.${system}.default;
+          # Prefer nixpkgs runtime tools over upstream pm/lock.json prebuilt
+          # tarballs so hermes-agent shares the root nixpkgs closure and binary
+          # cache. Build-only pnpm stays pinned to upstream's exact version
+          # (required by package.json preinstall and pnpm-deps-hash), with
+          # upstream's patchelf-0.19.2-only patch bypassed on other patchelf
+          # versions.
+          hermesAgentPackage = hermes-agent.packages.${system}.default.override (prev: {
+            pmPackages = prev.pmPackages // {
+              node = pkgs.nodejs_26;
+              ffmpeg = pkgs.ffmpeg-headless;
+              ripgrep = pkgs.ripgrep;
+              python = pkgs.python314;
+              uv = pkgs.uv;
+              pnpm = prev.pmPackages.pnpm.overrideAttrs (old: {
+                nativeBuildInputs =
+                  if pkgs.patchelf.version != "0.19.2" then
+                    map (dep: if (dep.pname or null) == "patchelf" then pkgs.patchelf else dep) (old.nativeBuildInputs or [ ])
+                  else
+                    (old.nativeBuildInputs or [ ]);
+              });
+            };
+          });
           hermesServicePackage = import ./lib/hermes-service.nix { inherit pkgs; };
           mkHermesAgentSandboxBase = mkSandbox (import ./templates/hermes-agent.nix {
             inherit pkgs hermesAgentPackage hermesServicePackage;
